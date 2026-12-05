@@ -1,12 +1,14 @@
 
 import requests
-from .api import post_json, missing_cert
+from .api import post_json, VERIFY, TIMEOUT
 import base64, urllib.parse, re
 
 
 def follow_redir_until_anyshare(url, session=None, verbose=False, **kwargs):
     if (session is None):
         session = requests
+    kwargs.setdefault('verify', VERIFY)
+    kwargs.setdefault('timeout', TIMEOUT)
     while True:
         response = session.get(url, allow_redirects=False, **kwargs)
         if response.status_code in (301, 302, 303, 307, 308):
@@ -64,7 +66,7 @@ def get_access_token(base_url: str, username: str, password: str, *, verbose=Fal
 
     verbose_print('sending /oauth2/auth')
     verbose_print('')
-    r = session.get(f'{base_url}/oauth2/auth?audience=&client_id=0f4bc444-d39a-4945-84a3-023d1f439148&redirect_uri=anyshare%3A%2F%2Foauth2%2Flogin%2Fcallback&response_type=code&state={state}&scope=offline+openid+all&lang=zh-cn&udids=00-50-56-C0-00-01', verify=missing_cert, allow_redirects=redir)
+    r = session.get(f'{base_url}/oauth2/auth?audience=&client_id=0f4bc444-d39a-4945-84a3-023d1f439148&redirect_uri=anyshare%3A%2F%2Foauth2%2Flogin%2Fcallback&response_type=code&state={state}&scope=offline+openid+all&lang=zh-cn&udids=00-50-56-C0-00-01', verify=VERIFY, timeout=TIMEOUT, allow_redirects=redir)
 
     challenge, csrf_token = extract_login_challenge(r.text)
 
@@ -126,7 +128,7 @@ def get_access_token(base_url: str, username: str, password: str, *, verbose=Fal
         "anyshare://oauth2/login/callback\r\n"
         "------WebKitFormBoundarywPAfbB36kbRTzgzy--"
     )
-    r = session.post(f'{base_url}/oauth2/token', headers=headers, data=data)
+    r = session.post(f"{base_url}/oauth2/token", headers=headers, data=data, verify=VERIFY, timeout=TIMEOUT)
     r_json = r.json()
     verbose_print(r_json)
     return r_json['access_token']

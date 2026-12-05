@@ -1,11 +1,68 @@
 
 
-from . import api, rsa_utils, auth_session
+from . import api, rsa_utils, auth_session, local_storage
 
-import time
+import time, os, re, json, hashlib, threading
+from concurrent.futures import ThreadPoolExecutor
+
+
+MiB = 1024 * 1024
+DEFAULT_PART_SIZE = 16 * MiB
+MIN_PART_SIZE = 5 * MiB        # S3 limit (except the last part)
+MAX_PARTS = 10000              # S3 limit
+PART_RETRY = 10
+AUTH_BATCH = 8                 # number of part urls requested at a time
+
+
+def adjust_part_size(file_size: int, part_size: int) -> int:
+    part_size = max(int(part_size), MIN_PART_SIZE)
+    while ((file_size + part_size - 1) // part_size > MAX_PARTS):
+        part_size *= 2
+    return part_size
+
+
+class UploadStateStore():
+    '''
+    stores multipart upload progress on disk so an interrupted upload can be resumed.
+    one json file per (local file, size, mtime, remote dir, name).
+    '''
+
+    def __init__(self, folder='bhpan/uploads'):
+        self.dir = os.path.join(local_storage.get_user_data_dir(), folder)
+        os.makedirs(self.dir, exist_ok=True)
+
+    def make_key(self, local_path, parent_dir_id, name):
+        st = os.stat(local_path)
+        raw = '\n'.join([os.path.abspath(local_path), str(st.st_size), str(int(st.st_mtime)), parent_dir_id, name])
+        return hashlib.sha1(raw.encode('utf-8')).hexdigest()
+
+    def _path(self, key):
+        return os.path.join(self.dir, key + '.json')
+
+    def load(self, key):
+        try:
+            with open(self._path(key), 'r') as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def save(self, key, state):
+        tmp = self._path(key) + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(state, f)
+        os.replace(tmp, self._path(key))
+
+    def remove(self, key):
+        try:
+            os.remove(self._path(key))
+        except OSError:
+            pass
 
 
 class ApiManagerException(Exception):
+    pass
+
+class UploadException(ApiManagerException):
     pass
 
 class WrongPasswordException(ApiManagerException):
@@ -305,7 +362,9 @@ class ApiManager():
             sp = header_str.split(': ')
             if (len(sp) == 2):
                 headers[sp[0]] = sp[1]
-        api.put_file(r['authrequest'][1], headers, content)
+        r_put = api.put_file(r['authrequest'][1], headers, content)
+        if (r_put.status_code not in (200, 201)):
+            raise UploadException(f'object storage returned HTTP {r_put.status_code}: {r_put.text[:300]}')
 
         # finish
         r_finish = api.post_json(self._make_url('/file/osendupload'), {
@@ -315,6 +374,241 @@ class ApiManager():
         #print(r_finish)
         return r['docid']
     
+    # ---------------- large file upload ----------------
+
+    def _find_existing_file(self, parent_dir_id: str, name: str):
+        parent_dir = self.get_resource_path(parent_dir_id)
+        return self.get_resource_id(parent_dir + '/' + name)
+
+    @staticmethod
+    def _parse_authrequest_headers(authrequest: list) -> dict:
+        headers = dict()
+        for header_str in authrequest[2:]:
+            sp = header_str.split(': ', 1)
+            if (len(sp) == 2):
+                headers[sp[0]] = sp[1]
+        return headers
+
+    def _put_with_auth(self, authrequest: list, content: bytes):
+        '''PUT one block of bytes to object storage, return ETag (without quotes). raises UploadException.'''
+        headers = self._parse_authrequest_headers(authrequest)
+        r = api.put_file(authrequest[1], headers, content)
+        if (r.status_code not in (200, 201)):
+            raise UploadException(f'object storage returned HTTP {r.status_code}: {r.text[:300]}')
+        etag = (r.headers.get('ETag') or '').strip('"')
+        expected = hashlib.md5(content).hexdigest()
+        if (etag and etag.lower() != expected):
+            raise UploadException(f'ETag mismatch: server {etag}, local md5 {expected}')
+        return etag or expected
+
+    def upload_file_single_put(self, parent_dir_id: str, name: str, content: bytes, existing_file_id: str=None) -> str:
+        '''upload bytes with one PUT (retry-safe). returns docid'''
+        self._check_token()
+        edit_mode = existing_file_id is not None
+        r = api.post_json(self._make_url('/file/osbeginupload'), {
+            'docid': existing_file_id if edit_mode else parent_dir_id,
+            'length': len(content),
+            'name': None if edit_mode else name,
+            'reqmethod': 'PUT',
+        }, tokenid=self._tokenid)
+        last_err = None
+        for retry in range(PART_RETRY):
+            try:
+                self._put_with_auth(r['authrequest'], content)
+                break
+            except UploadException as e:
+                last_err = e
+                print(f'upload failed ({e}), retry {retry+1}')
+                time.sleep(1)
+        else:
+            raise last_err
+        self._check_token()
+        api.post_json(self._make_url('/file/osendupload'), {
+            'docid': r['docid'],
+            'rev': r['rev'],
+        }, tokenid=self._tokenid)
+        return r['docid']
+
+    def _get_part_auth(self, docid, rev, uploadid, part_numbers):
+        '''returns {part_number(int): authrequest}'''
+        self._check_token()
+        part_numbers = sorted(part_numbers)
+        # express as comma separated ranges, e.g. "1-3,5,7-8"
+        ranges = []
+        start = prev = part_numbers[0]
+        for n in part_numbers[1:] + [None]:
+            if (n is not None and n == prev + 1):
+                prev = n
+                continue
+            ranges.append(f'{start}-{prev}' if start != prev else f'{start}')
+            if (n is not None):
+                start = prev = n
+        r = api.post_json(self._make_url('/file/osuploadpart'), {
+            'docid': docid,
+            'rev': rev,
+            'uploadid': uploadid,
+            'parts': ','.join(ranges),
+            'reqmethod': 'PUT',
+        }, tokenid=self._tokenid)
+        return {int(k): v for k, v in r['authrequests'].items()}
+
+    def _complete_multipart(self, docid, rev, uploadid, partinfo: dict):
+        self._check_token()
+        r = api.post_raw(self._make_url('/file/oscompleteupload'), {
+            'docid': docid,
+            'rev': rev,
+            'uploadid': uploadid,
+            'partinfo': {str(k): v for k, v in partinfo.items()},
+        }, tokenid=self._tokenid)
+        # response: multipart body with an XML part (CompleteMultipartUpload) and a JSON part (authrequest)
+        content_type = r.headers.get('Content-Type', '')
+        m = re.search(r'boundary=([^;]+)', content_type)
+        if (m is None):
+            raise UploadException(f'unexpected oscompleteupload response: {content_type} {r.text[:300]}')
+        boundary = m.group(1).strip().strip('"')
+        xml_body = None
+        authrequest = None
+        for seg in r.content.split(b'--' + boundary.encode()):
+            seg = seg.strip()
+            if (seg in (b'', b'--')):
+                continue
+            # a segment may carry part headers, the payload starts after the first blank line if so
+            if (b'\r\n\r\n' in seg and not seg.startswith((b'<', b'{'))):
+                seg = seg.split(b'\r\n\r\n', 1)[1].strip()
+            if (seg.startswith(b'<')):
+                xml_body = seg
+            elif (seg.startswith(b'{')):
+                authrequest = json.loads(seg)['authrequest']
+        if (xml_body is None or authrequest is None):
+            raise UploadException(f'can not parse oscompleteupload response: {r.text[:300]}')
+        headers = self._parse_authrequest_headers(authrequest)
+        rr = api.request_with_retry(authrequest[0], authrequest[1], headers=headers, data=xml_body)
+        if (rr.status_code != 200 or b'<Error>' in rr.content):
+            raise UploadException(f'complete multipart failed: HTTP {rr.status_code} {rr.text[:300]}')
+        self._check_token()
+        api.post_json(self._make_url('/file/osendupload'), {
+            'docid': docid,
+            'rev': rev,
+        }, tokenid=self._tokenid)
+
+    def upload_file_multipart(self, parent_dir_id: str, name: str, local_path: str, *,
+            part_size: int=DEFAULT_PART_SIZE, workers: int=1, existing_file_id: str=None,
+            progress=None, state_store=None) -> str:
+        '''
+        upload a local file in parts, returns docid.
+        progress: callable(n_bytes) called as data is uploaded
+        state_store: UploadStateStore, enables resume after interruption
+        '''
+        file_size = os.path.getsize(local_path)
+        part_size = adjust_part_size(file_size, part_size)
+        n_parts = (file_size + part_size - 1) // part_size
+        edit_mode = existing_file_id is not None
+
+        state_key = None
+        state = None
+        if (state_store is not None):
+            state_key = state_store.make_key(local_path, parent_dir_id, name)
+            state = state_store.load(state_key)
+            if (state is not None and state.get('part_size') != part_size):
+                state = None
+
+        if (state is not None):
+            # check the stored upload is still accepted by the server
+            try:
+                self._get_part_auth(state['docid'], state['rev'], state['uploadid'], [1])
+                print(f'resuming upload, {len(state["parts"])}/{n_parts} parts done')
+            except api.ApiException:
+                print('stored upload session expired, starting over')
+                state_store.remove(state_key)
+                state = None
+
+        if (state is None):
+            self._check_token()
+            r = api.post_json(self._make_url('/file/osinitmultiupload'), {
+                'docid': existing_file_id if edit_mode else parent_dir_id,
+                'length': file_size,
+                'name': None if edit_mode else name,
+                'ondup': 3 if edit_mode else 1,
+            }, tokenid=self._tokenid)
+            state = {
+                'docid': r['docid'], 'rev': r['rev'], 'uploadid': r['uploadid'],
+                'part_size': part_size, 'parts': {},
+            }
+            if (state_store is not None):
+                state_store.save(state_key, state)
+
+        done = {int(k): v for k, v in state['parts'].items()}
+        if (progress is not None):
+            progress(sum(v[1] for v in done.values()))
+        todo = [n for n in range(1, n_parts + 1) if n not in done]
+        lock = threading.Lock()
+
+        def read_part(n):
+            with open(local_path, 'rb') as f:
+                f.seek((n - 1) * part_size)
+                return f.read(part_size)
+
+        def upload_part(n, auth):
+            content = read_part(n)
+            last_err = None
+            for retry in range(PART_RETRY):
+                if (auth is None):
+                    try:
+                        auth = self._get_part_auth(state['docid'], state['rev'], state['uploadid'], [n])[n]
+                    except Exception as e:
+                        last_err = e
+                        print(f'part {n}: getting upload url failed ({e}), retry {retry+1}')
+                        time.sleep(2)
+                        continue
+                try:
+                    etag = self._put_with_auth(auth, content)
+                except Exception as e:
+                    last_err = e
+                    print(f'part {n}: {e}, retry {retry+1}')
+                    auth = None  # signature may have expired, get a fresh one
+                    time.sleep(2)
+                    continue
+                with lock:
+                    done[n] = [etag, len(content)]
+                    state['parts'][str(n)] = [etag, len(content)]
+                    if (state_store is not None):
+                        state_store.save(state_key, state)
+                if (progress is not None):
+                    progress(len(content))
+                return
+            raise UploadException(f'part {n} failed after {PART_RETRY} retries: {last_err}')
+
+        # request signed urls in small batches so they do not expire before use
+        batch = max(AUTH_BATCH, workers * 2)
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            for i in range(0, len(todo), batch):
+                nums = todo[i:i + batch]
+                auths = self._get_part_auth(state['docid'], state['rev'], state['uploadid'], nums)
+                futures = [pool.submit(upload_part, n, auths.get(n)) for n in nums]
+                for fu in futures:
+                    fu.result()
+
+        self._complete_multipart(state['docid'], state['rev'], state['uploadid'], done)
+        if (state_store is not None):
+            state_store.remove(state_key)
+        return state['docid']
+
+    def upload_local_file(self, parent_dir_id: str, name: str, local_path: str, *,
+            part_size: int=DEFAULT_PART_SIZE, workers: int=1, progress=None, state_store=None) -> str:
+        '''upload entry for local files: single PUT for small files, multipart for large ones'''
+        self._check_token()
+        existing_file_id = self._find_existing_file(parent_dir_id, name)
+        file_size = os.path.getsize(local_path)
+        if (file_size <= part_size):
+            with open(local_path, 'rb') as f:
+                content = f.read()
+            docid = self.upload_file_single_put(parent_dir_id, name, content, existing_file_id)
+            if (progress is not None):
+                progress(len(content))
+            return docid
+        return self.upload_file_multipart(parent_dir_id, name, local_path, part_size=part_size,
+            workers=workers, existing_file_id=existing_file_id, progress=progress, state_store=state_store)
+
     def download_file(self, file_id: str, stream=False):
         '''
             download as bytes
@@ -464,7 +758,7 @@ class ApiManager():
         self._check_token()
         d = {
             'docid': dir_id,
-            'attr': 'true' if with_attr else 'false',
+            'attr': bool(with_attr),  # server now validates the type, a string is rejected
         }
         if (by is not None):
             d['by'] = by

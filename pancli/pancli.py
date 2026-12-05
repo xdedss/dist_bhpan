@@ -46,36 +46,23 @@ def sizeof_fmt(num, suffix=""):
 
 
 # upload entry point
-def upload_file(manager: ApiManager, local_path, remote_dir, rename=None, sleep_interval=0.5, allow_recurse=False):
+def upload_file(manager: ApiManager, local_path, remote_dir, rename=None, sleep_interval=0.5, allow_recurse=False,
+        part_size=None, workers=1):
     remote_dir = remote_dir.strip('/')
     local_path = os.path.normpath(local_path)
     remote_name = rename if rename is not None else os.path.split(os.path.abspath(local_path))[1]
-    #print(local_path, '->', remote_dir, 'as', remote_name)
     if (not os.path.exists(local_path)):
         print('no such file ', local_path)
         return
     if (os.path.isfile(local_path)):
-        # simply upload it
-        print(f'{local_path}: ', end='')
-        use_stream = False
         file_size = os.path.getsize(local_path)
-        print(f'{file_size}({sizeof_fmt(file_size)})')
-
-        if (file_size > (1024 * 1024)):
-            use_stream = True
-        
+        print(f'{local_path}: {file_size}({sizeof_fmt(file_size)})')
         dir_id = manager.create_dirs_by_path(remote_dir)
-
-        if (use_stream):
-            with open(local_path, 'rb') as f:
-                with tqdm.tqdm(total=file_size, unit="B", unit_scale=True, unit_divisor=1024) as t:
-                    wrapped_file = tqdm.utils.CallbackIOWrapper(t.update, f, "read")
-                    manager.upload_file(dir_id, remote_name, wrapped_file, stream_len=file_size)
-        else:
-            with open(local_path, 'rb') as f:
-                f_bytes = f.read()
-            print('uploading...')
-            manager.upload_file(dir_id, remote_name, f_bytes)
+        if (part_size is None):
+            part_size = utils.api_manager.DEFAULT_PART_SIZE
+        with tqdm.tqdm(total=file_size, unit="B", unit_scale=True, unit_divisor=1024) as t:
+            manager.upload_local_file(dir_id, remote_name, local_path, part_size=part_size, workers=workers,
+                progress=t.update, state_store=utils.api_manager.UploadStateStore())
     else:
         # dir, recurse
         if (allow_recurse):
@@ -84,7 +71,8 @@ def upload_file(manager: ApiManager, local_path, remote_dir, rename=None, sleep_
             for p in ls:
                 full_path = os.path.join(local_path, p)
                 time.sleep(sleep_interval) # slower
-                upload_file(manager, full_path, full_path_remote, sleep_interval=sleep_interval, allow_recurse=allow_recurse)
+                upload_file(manager, full_path, full_path_remote, sleep_interval=sleep_interval, allow_recurse=allow_recurse,
+                    part_size=part_size, workers=workers)
             if (len(ls) == 0):
                 # empty dir
                 manager.create_dirs_by_path(full_path_remote)
@@ -557,8 +545,10 @@ CwIDAQAB
     subparser.add_argument('remotedir', help='remote directory')
     subparser.add_argument('--rename', default=None, help='rename uploaded file')
     subparser.add_argument('-r', action='store_true', dest='recurse', help='upload entire directory')
-    subparser.set_defaults(func=lambda:upload_file(m, args.localfile, process_remote_home(m, args.remotedir), 
-        rename=args.rename, allow_recurse=args.recurse))
+    subparser.add_argument('--part-size', type=int, default=16, help='multipart part size in MiB (default 16, min 5)')
+    subparser.add_argument('-j', '--jobs', type=int, default=4, help='parallel part uploads (default 4)')
+    subparser.set_defaults(func=lambda:upload_file(m, args.localfile, process_remote_home(m, args.remotedir),
+        rename=args.rename, allow_recurse=args.recurse, part_size=args.part_size * 1024 * 1024, workers=args.jobs))
     
     subparser = subparsers.add_parser('download', add_help=False)
     subparser.add_argument('remotefile', help='remote file path')
