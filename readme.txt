@@ -3,8 +3,17 @@
 
 # Anyshare API 参考 https://developers.aishutech.com/openDoc/product/2/version/3/doc/15
 
-# 安装
-python setup.py install
+# 安装（建议在虚拟环境中）
+pip install -e .
+
+# 本机改造说明（adapt-network 分支）
+# - TLS 使用 certifi 证书库（服务器 2025 年起换为 GlobalSign R46 证书链），可用 BHPAN_CA_BUNDLE 指定证书文件
+# - 超时：BHPAN_CONNECT_TIMEOUT（默认 10 秒）、BHPAN_READ_TIMEOUT（默认 60 秒，指两次收到数据之间的最长间隔）
+# - 上传超过分片大小的文件自动分片并发上传，每片校验 MD5，中断后重新执行同一命令会断点续传
+#     bhpan upload big.tar home/temp --part-size 16 -j 4
+# - 下载先写入 <文件名>.bhpan-part，断流自动重试，中断后重新执行同一命令会续传，完成后核对大小
+# - 无人值守：设置 BHPAN_USERNAME、BHPAN_PASSWORD 环境变量即可登录（不写入配置文件）；
+#   没有终端且缺少凭据时以退出码 2 结束而不是等待输入；命令失败时退出码为 1
 
 
 

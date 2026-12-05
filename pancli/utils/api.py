@@ -48,6 +48,14 @@ class ApiException(Exception):
         self.err = err
 
 
+def err_code(e):
+    '''error code of an ApiException, None if absent. v7 uses "code", older servers used "errcode"'''
+    err = getattr(e, 'err', None)
+    if (not isinstance(err, dict)):
+        return None
+    return err.get('code', err.get('errcode'))
+
+
 def _raise_for_status(r: requests.Response, ok_codes=(200,)):
     if (r.status_code not in ok_codes):
         j = None

@@ -166,7 +166,7 @@ class ApiManager():
         try:
             access_token = auth_session.get_access_token(f'https://{self.host}:443/', self._username, self._encrypted, verbose=False)
         except api.ApiException as e:
-            if (e.err is not None and e.err['code'] == 401001003):
+            if (api.err_code(e) == 401001003):
                 raise WrongPasswordException(e)
             else:
                 raise
@@ -183,7 +183,7 @@ class ApiManager():
                 try:
                     self.get_entrydoc()
                 except api.ApiException as e:
-                    if (e.err is not None and e.err['code'] == 401001001): # invalid token
+                    if (api.err_code(e) == 401001001): # invalid token
                         print('updating token cache')
                         self._update_token()
         else:
@@ -209,7 +209,7 @@ class ApiManager():
                 'namepath': path,
             }, tokenid=self._tokenid)
         except api.ApiException as e:
-            if (e.err is not None and (e.err['code'] in [404006, 403024, 404002006])):
+            if (api.err_code(e) in [404006, 403024, 404002006]):
                 return None
             else:
                 raise
@@ -219,7 +219,7 @@ class ApiManager():
         return res
 
     def list_root(self):
-        '''
+        r'''
         entry-doc-lib?sort=doc_lib_name&direction=asc
         [
             {
@@ -272,7 +272,7 @@ class ApiManager():
         try:
             meta = self.get_file_meta(docid)
         except api.ApiException as e:
-            if (e.err is not None and e.err['errcode'] == 403015):
+            if (api.err_code(e) in (403015, 403002015)):  # v7: 403002015
                 return False # is directory
             else:
                 raise
@@ -753,7 +753,7 @@ class ApiManager():
                 'ondup': ondup,
             }, tokenid=self._tokenid)
         except api.ApiException as e:
-            if (e.err is not None and (e.err['errcode'] in [403019])): # not used in v7
+            if (api.err_code(e) in (403019, 403002019)):  # v7 code inferred from the 403015 -> 403002015 pattern
                 raise MoveToChildDirectoryException()
             else:
                 raise
@@ -777,7 +777,7 @@ class ApiManager():
                 'ondup': ondup,
             }, tokenid=self._tokenid)
         except api.ApiException as e:
-            if (e.err is not None and (e.err['errcode'] in [403019])): # not used in v7
+            if (api.err_code(e) in (403019, 403002019)):  # v7 code inferred from the 403015 -> 403002015 pattern
                 raise MoveToChildDirectoryException()
             else:
                 raise

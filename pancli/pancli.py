@@ -53,7 +53,7 @@ def upload_file(manager: ApiManager, local_path, remote_dir, rename=None, sleep_
     remote_name = rename if rename is not None else os.path.split(os.path.abspath(local_path))[1]
     if (not os.path.exists(local_path)):
         print('no such file ', local_path)
-        return
+        return False
     if (os.path.isfile(local_path)):
         file_size = os.path.getsize(local_path)
         print(f'{local_path}: {file_size}({sizeof_fmt(file_size)})')
@@ -66,18 +66,22 @@ def upload_file(manager: ApiManager, local_path, remote_dir, rename=None, sleep_
     else:
         # dir, recurse
         if (allow_recurse):
+            ok = True
             ls = os.listdir(local_path)
             full_path_remote = remote_dir + '/' + remote_name
             for p in ls:
                 full_path = os.path.join(local_path, p)
                 time.sleep(sleep_interval) # slower
-                upload_file(manager, full_path, full_path_remote, sleep_interval=sleep_interval, allow_recurse=allow_recurse,
-                    part_size=part_size, workers=workers)
+                if (upload_file(manager, full_path, full_path_remote, sleep_interval=sleep_interval, allow_recurse=allow_recurse,
+                        part_size=part_size, workers=workers) is False):
+                    ok = False
             if (len(ls) == 0):
                 # empty dir
                 manager.create_dirs_by_path(full_path_remote)
+            return ok
         else:
             print(f'{local_path} is a directory, use -r for recursion')
+            return False
 
 
 def upload_file_single(manager: ApiManager, local_path, remote_dir, rename=None):
@@ -126,7 +130,7 @@ def download_file(manager: ApiManager, remote_path, local_dir, rename=None, slee
     file_info = manager.get_resource_info_by_path(remote_path)
     if (file_info is None):
         print('no such file ', remote_path)
-        return
+        return False
     elif (file_info.size != -1):
         # file, download it
         print(f'{remote_path}: {file_info.size}({sizeof_fmt(file_info.size)})')
@@ -138,17 +142,17 @@ def download_file(manager: ApiManager, remote_path, local_dir, rename=None, slee
         if (allow_recurse):
             dirs, files = manager.list_dir(file_info.docid, by='name')
             full_path_local = os.path.join(local_dir, local_name)
-            for d in dirs:
+            os.makedirs(full_path_local, exist_ok=True)  # keep empty remote dirs
+            ok = True
+            for d in dirs + files:
                 time.sleep(sleep_interval)
-                download_file(manager, remote_path + '/' + d['name'], full_path_local, 
-                    sleep_interval=sleep_interval, allow_recurse=allow_recurse)
-            for d in files:
-                time.sleep(sleep_interval)
-                download_file(manager, remote_path + '/' + d['name'], full_path_local, 
-                    sleep_interval=sleep_interval, allow_recurse=allow_recurse)
+                if (download_file(manager, remote_path + '/' + d['name'], full_path_local,
+                        sleep_interval=sleep_interval, allow_recurse=allow_recurse) is False):
+                    ok = False
+            return ok
         else:
             print(f'{remote_path} is a directory, use -r for recursion')
-            return
+            return False
 
 
 
@@ -163,7 +167,7 @@ def download_file_single(manager: ApiManager, remote_path, local_dir, rename=Non
         file_meta = manager.get_file_meta(file_id)
         print('file size: ', file_meta.size)
     except ApiException as e:
-        if (e.err is not None and e.err['errcode'] == 403015):
+        if (utils.api.err_code(e) in (403015, 403002015)):
             # is dir
             print('can not download directory (yet)')
         else:
@@ -190,7 +194,7 @@ def show_file_info(manager: ApiManager, remote_path, readable=False):
     file_info = manager.get_resource_info_by_path(remote_path)
     if (file_info is None):
         print('no such file', remote_path)
-        return
+        return False
     elif (file_info.size != -1):
         meta = manager.get_file_meta(file_info.docid)
         print(remote_path)
@@ -350,7 +354,7 @@ def link_actions(manager: ApiManager, action: str, remote_path: str, expires: in
             manager.delete_link(file_info.docid)
             return True
     else:
-        raise 'wtf'
+        raise ValueError(f'unknown link action: {action}')
 
 
 
@@ -633,56 +637,83 @@ CwIDAQAB
 
     
             
-    # get username
-    if (args.username is None):
-        # use stored username
-        username = config.get_by_path('username')
-        if (username is None):
-            username = input('Username: ')
-            config.set_by_path('username', username)
-    else:
-        username = args.username
-        #print(f'Username: {username}')
-    
-    # get secret
-    store_password = config.get_by_path('store_password') and args.username is None
+    # credentials, in order of priority:
+    #   username: -u > BHPAN_USERNAME > stored config > prompt
+    #   password: BHPAN_PASSWORD (never stored) > stored encrypted password > prompt
+    # in non-interactive use (no tty), missing or wrong credentials exit with code 2 instead of prompting.
+    interactive = sys.stdin.isatty()
+    env_user = os.environ.get('BHPAN_USERNAME') or None
+    env_pass = os.environ.get('BHPAN_PASSWORD') or None
+    stored_user = config.get_by_path('username')
+
+    def fail_login(msg):
+        print(msg, file=sys.stderr)
+        sys.exit(2)
+
+    def ask_password():
+        if (not interactive):
+            fail_login('password required: run bhpan once in a terminal, or set BHPAN_PASSWORD')
+        return getpass.getpass()
+
+    username = args.username or env_user or stored_user
+    if (username is None):
+        if (not interactive):
+            fail_login('username required: run bhpan once in a terminal, or set BHPAN_USERNAME')
+        username = input('Username: ')
+    # the stored password and token cache belong to the stored user only
+    is_stored_user = (stored_user is None or username == stored_user)
+    persist = is_stored_user and env_pass is None and bool(config.get_by_path('store_password'))
+    if (persist and stored_user is None):
+        config.set_by_path('username', username)
+        stored_user = username
+
     password = None
     encrypted = None
-    if (store_password):
+    if (env_pass is not None):
+        password = env_pass
+    elif (persist):
         encrypted = config.get_by_path('encrypted')
         if (encrypted is None):
-            password = getpass.getpass()
+            password = ask_password()
             config.set_by_path('encrypted', utils.rsa_utils.encrypt(password, pubkey))
     else:
-        password = getpass.getpass()
+        password = ask_password()
 
-    # try login
+    use_cache = (username == stored_user)
     login_ok = False
     for retry in range(3):
         try:
             m = ApiManager(
                 host, username, password, pubkey, encrypted=encrypted,
-                cached_token=config.get_by_path('cached_token/token'),
-                cached_expire=config.get_by_path('cached_token/expires'))
+                cached_token=config.get_by_path('cached_token/token') if use_cache else None,
+                cached_expire=config.get_by_path('cached_token/expires') if use_cache else None)
             login_ok = True
             break
-        except utils.api_manager.WrongPasswordException as e:
+        except utils.api_manager.WrongPasswordException:
+            if (env_pass is not None):
+                fail_login('wrong username or password (from BHPAN_USERNAME/BHPAN_PASSWORD)')
             print('wrong username/pass, try', retry)
             time.sleep(1)
-            password = getpass.getpass()
-            config.set_by_path('encrypted', utils.rsa_utils.encrypt(password, pubkey))
+            password = ask_password()
+            encrypted = None  # make ApiManager use the newly typed password
+            if (persist):
+                config.set_by_path('encrypted', utils.rsa_utils.encrypt(password, pubkey))
 
-    if (login_ok):
-        config.save()
-        args.func()
-        if (m._expires > 0):
-            config.set_by_path('cached_token/token', m._tokenid)
-            config.set_by_path('cached_token/expires', m._expires)
+    if (not login_ok):
+        if (persist):
+            config.remove_by_path('username')
+            config.remove_by_path('encrypted')
             config.save()
-    else:
-        config.remove_by_path('username')
-        config.remove_by_path('encrypted')
+        sys.exit(2)
+
+    config.save()
+    result = args.func()
+    if (use_cache and m._expires > 0):
+        config.set_by_path('cached_token/token', m._tokenid)
+        config.set_by_path('cached_token/expires', m._expires)
         config.save()
+    if (result is False):
+        sys.exit(1)
 
 
 

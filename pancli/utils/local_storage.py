@@ -33,8 +33,14 @@ class StoredObject():
         if (not os.path.isfile(self.storage_file)):
             print('creating config file', self.storage_file)
         s = json.dumps(self.json_obj)
-        with open(self.storage_file, 'w') as f:
+        # the config holds the encrypted password and access token: owner read/write only
+        fd = os.open(self.storage_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
             f.write(s)
+        try:
+            os.chmod(self.storage_file, 0o600)
+        except OSError:
+            pass
     
     def get_by_path(self, path, default_val=None):
         keys = path.split('/')
