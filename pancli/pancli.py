@@ -131,12 +131,8 @@ def download_file(manager: ApiManager, remote_path, local_dir, rename=None, slee
         # file, download it
         print(f'{remote_path}: {file_info.size}({sizeof_fmt(file_info.size)})')
         os.makedirs(local_dir, exist_ok=True)
-        with open(os.path.join(local_dir, local_name), 'wb') as f:
-            with tqdm.tqdm(total=file_info.size, unit="B", unit_scale=True, unit_divisor=1024) as t:
-                download_iter = manager.download_file(file_info.docid, stream=True)
-                for data in download_iter.iter_content(1024):
-                    t.update(len(data))
-                    f.write(data)
+        with tqdm.tqdm(total=file_info.size, unit="B", unit_scale=True, unit_divisor=1024) as t:
+            manager.download_to_file(file_info.docid, os.path.join(local_dir, local_name), progress=t.update)
     else:
         # dir, recurse
         if (allow_recurse):

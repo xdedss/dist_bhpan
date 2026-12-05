@@ -3,6 +3,7 @@
 from . import api, rsa_utils, auth_session, local_storage
 
 import time, os, re, json, hashlib, threading
+import requests
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -12,6 +13,9 @@ MIN_PART_SIZE = 5 * MiB        # S3 limit (except the last part)
 MAX_PARTS = 10000              # S3 limit
 PART_RETRY = 10
 AUTH_BATCH = 8                 # number of part urls requested at a time
+DOWNLOAD_CHUNK = MiB
+DOWNLOAD_RETRY = 10            # consecutive failures without progress before giving up
+PART_SUFFIX = '.bhpan-part'
 
 
 def adjust_part_size(file_size: int, part_size: int) -> int:
@@ -63,6 +67,9 @@ class ApiManagerException(Exception):
     pass
 
 class UploadException(ApiManagerException):
+    pass
+
+class DownloadException(ApiManagerException):
     pass
 
 class WrongPasswordException(ApiManagerException):
@@ -608,6 +615,99 @@ class ApiManager():
             return docid
         return self.upload_file_multipart(parent_dir_id, name, local_path, part_size=part_size,
             workers=workers, existing_file_id=existing_file_id, progress=progress, state_store=state_store)
+
+    def download_to_file(self, file_id: str, dest_path: str, *, progress=None, chunk_size: int=DOWNLOAD_CHUNK) -> int:
+        '''
+        download a remote file to dest_path with resume support, returns file size.
+        data is written to <dest>.bhpan-part first, with <dest>.bhpan-part.json recording docid/rev/size;
+        rerunning after an interruption continues from the existing part file if the remote rev is unchanged.
+        network errors during transfer are retried from the current offset with a fresh download url.
+        '''
+        part_path = dest_path + PART_SUFFIX
+        meta_path = part_path + '.json'
+
+        def get_auth():
+            self._check_token()
+            return api.post_json(self._make_url('/file/osdownload'), {
+                'docid': file_id,
+                'authtype': 'QUERY_STRING',
+            }, tokenid=self._tokenid)
+
+        r = get_auth()
+        rev, size = r['rev'], r['size']
+
+        offset = 0
+        try:
+            with open(meta_path, 'r') as f:
+                meta = json.load(f)
+            if (meta.get('docid') == file_id and meta.get('rev') == rev and meta.get('size') == size
+                    and os.path.isfile(part_path)):
+                offset = os.path.getsize(part_path)
+                if (offset > size):
+                    offset = 0
+                elif (offset > 0):
+                    print(f'resuming download from {offset} bytes')
+        except (OSError, ValueError):
+            pass
+        if (offset == 0):
+            open(part_path, 'wb').close()
+            with open(meta_path, 'w') as f:
+                json.dump({'docid': file_id, 'rev': rev, 'size': size}, f)
+        if (progress is not None and offset > 0):
+            progress(offset)
+
+        failures = 0
+        while (offset < size):
+            headers = {'Range': f'bytes={offset}-'} if offset > 0 else {}
+            try:
+                resp = api.request_with_retry('GET', r['authrequest'][1], headers=headers, stream=True)
+                if (resp.status_code == 200 and offset > 0):
+                    # server ignored the range, start over
+                    print('server ignored range request, restarting download')
+                    if (progress is not None):
+                        progress(-offset)
+                    offset = 0
+                    open(part_path, 'wb').close()
+                elif (resp.status_code not in (200, 206)):
+                    raise DownloadException(f'HTTP {resp.status_code}: {resp.text[:300]}')
+                with open(part_path, 'r+b') as f:
+                    f.seek(offset)
+                    for data in resp.iter_content(chunk_size):
+                        f.write(data)
+                        offset += len(data)
+                        failures = 0
+                        if (progress is not None):
+                            progress(len(data))
+                resp.close()
+            except (requests.exceptions.RequestException, DownloadException) as e:
+                failures += 1
+                if (failures > DOWNLOAD_RETRY):
+                    raise DownloadException(f'download failed at {offset}/{size} bytes: {e}')
+                print(f'\ndownload interrupted at {offset}/{size} ({type(e).__name__}), retry {failures}')
+                time.sleep(2)
+                try:
+                    r = get_auth()  # fresh url in case the old one expired
+                except Exception as e2:
+                    print(f'getting download url failed: {e2}')
+                    continue
+                if (r['rev'] != rev):
+                    raise DownloadException('remote file changed during download, please retry')
+                continue
+            if (offset < size):
+                # stream ended early without an exception
+                failures += 1
+                if (failures > DOWNLOAD_RETRY):
+                    raise DownloadException(f'download incomplete: {offset}/{size} bytes')
+
+        actual = os.path.getsize(part_path)
+        if (actual != size):
+            raise DownloadException(f'size mismatch after download: local {actual}, remote {size}')
+        os.replace(part_path, dest_path)
+        try:
+            os.remove(meta_path)
+        except OSError:
+            pass
+        return size
 
     def download_file(self, file_id: str, stream=False):
         '''
