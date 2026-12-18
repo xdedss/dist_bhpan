@@ -1,4 +1,10 @@
 
+===============================
+由于毕业离校，本 repo 已停止维护
+以下分支由仍在校的同学接力维护，快去点个 star 吧
+https://github.com/Tukist/bhpan-cli
+===============================
+
 本项目提供了上传、下载、管理北航网盘文件的命令行工具，适合在无GUI的服务器上使用
 
 # Anyshare API 参考 https://developers.aishutech.com/openDoc/product/2/version/3/doc/15
