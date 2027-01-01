@@ -5,15 +5,15 @@ import json
 import os
 import time
 
+try:
+    import certifi
+except ImportError:
+    certifi = None
+
 from . import local_storage
 
-# fix ssl error
-local_path = os.path.join(local_storage.get_user_data_dir(), 'bhpan')
-os.makedirs(local_path, exist_ok=True)
-missing_cert = os.path.join(local_path, 'missing_cert.pem')
-if (not os.path.exists(missing_cert)):
-    with open(missing_cert, 'w') as f:
-        f.write('''
+# fix ssl error: combine default CA trust store with legacy GlobalSign R3 certs
+_LEGACY_GLOBALSIGN_CERTS = '''
 -----BEGIN CERTIFICATE-----
 MIIDXzCCAkegAwIBAgILBAAAAAABIVhTCKIwDQYJKoZIhvcNAQELBQAwTDEgMB4G
 A1UECxMXR2xvYmFsU2lnbiBSb290IENBIC0gUjMxEzARBgNVBAoTCkdsb2JhbFNp
@@ -63,7 +63,47 @@ XRrLODlkS1hyBjsfyTNZrmL1h117IFgntBA5SQNVl9ckedq5r4RSAU85jV8XK5UL
 REjRZt2I6M9Po9QL7guFLu4sPFJpwR1sPJvubS2THeo7SxYoNDtdyBHs7euaGcMa
 D/fayQ==
 -----END CERTIFICATE-----
-''')
+'''
+
+local_path = os.path.join(local_storage.get_user_data_dir(), 'bhpan')
+os.makedirs(local_path, exist_ok=True)
+
+
+def _build_ca_bundle() -> str:
+    bundle_path = os.path.join(local_path, 'ca_bundle.pem')
+    base_ca_text = ''
+    if certifi is not None:
+        certifi_path = certifi.where()
+        if os.path.isfile(certifi_path):
+            with open(certifi_path, 'r', encoding='utf-8') as cf:
+                base_ca_text = cf.read().rstrip()
+    combined = (base_ca_text + '\n' + _LEGACY_GLOBALSIGN_CERTS.strip() + '\n') if base_ca_text else (_LEGACY_GLOBALSIGN_CERTS.strip() + '\n')
+    needs_write = True
+    if os.path.isfile(bundle_path):
+        try:
+            with open(bundle_path, 'r', encoding='utf-8') as existing:
+                if existing.read() == combined:
+                    needs_write = False
+        except OSError:
+            pass
+    if needs_write:
+        with open(bundle_path, 'w', encoding='utf-8') as f:
+            f.write(combined)
+    return bundle_path
+
+
+missing_cert = _build_ca_bundle()
+
+
+def get_ssl_verify():
+    verify_env = os.environ.get('BHPAN_SSL_VERIFY')
+    if verify_env is not None and verify_env.strip().lower() in ('0', 'false', 'no', 'off'):
+        return False
+    for env_key in ('BHPAN_CA_BUNDLE', 'REQUESTS_CA_BUNDLE', 'SSL_CERT_FILE'):
+        ca_path = os.environ.get(env_key)
+        if ca_path and os.path.isfile(ca_path):
+            return ca_path
+    return missing_cert
 
 class ApiException(Exception):
 
@@ -86,12 +126,14 @@ def post_json(url: str, json_obj, tokenid: str=None, *, session: requests.Sessio
         else:
             requests_ = requests
         try:
-            r = requests_.post(url, headers=headers, data=j, verify=missing_cert)
+            r = requests_.post(url, headers=headers, data=j, verify=get_ssl_verify())
             if (r.status_code != 503):
                 break
             else:
                 print('503 server busy, retry:', retry+1)
                 time.sleep(1)
+        except requests.exceptions.SSLError:
+            raise
         except requests.exceptions.ConnectionError as e:
             # since v7 the server will occasionally not respond
             print('requests.exceptions.ConnectionError, retry:', retry+1)
@@ -114,7 +156,7 @@ def get_url(url: str, tokenid: str=None):
     if (tokenid is not None):
         headers['Authorization'] = 'Bearer ' + tokenid
     for retry in range(10):
-        r = requests.get(url, headers=headers, verify=missing_cert)
+        r = requests.get(url, headers=headers, verify=get_ssl_verify())
         if (r.status_code != 503):
             break
         else:
@@ -136,21 +178,23 @@ def get_url(url: str, tokenid: str=None):
 def put_file(url: str, headers: dict, content: bytes):
     for retry in range(10):
         try:
-            r = requests.put(url, headers=headers, data=content, verify=missing_cert)
+            r = requests.put(url, headers=headers, data=content, verify=get_ssl_verify())
             break
+        except requests.exceptions.SSLError:
+            raise
         except requests.exceptions.ConnectionError as e:
             print('requests.exceptions.ConnectionError, retry:', retry+1)
             time.sleep(1)
 
 def put_file_stream(url: str, headers: dict, content_stream):
-    r = requests.put(url, headers=headers, data=content_stream, verify=missing_cert)
+    r = requests.put(url, headers=headers, data=content_stream, verify=get_ssl_verify())
 
 
 def get_file(url: str):
-    r = requests.get(url, verify=missing_cert)
+    r = requests.get(url, verify=get_ssl_verify())
     return r.content
 
 def get_file_stream(url: str):
-    r = requests.get(url, stream=True, verify=missing_cert)
+    r = requests.get(url, stream=True, verify=get_ssl_verify())
     return r
 
